@@ -9,6 +9,5 @@ namespace Depra.IoC
 	public interface IContainer : IDisposable, IAsyncDisposable
 	{
 		IScope CreateScope();
-		IScope CreateScope(IScope parentScope);
 	}
 }

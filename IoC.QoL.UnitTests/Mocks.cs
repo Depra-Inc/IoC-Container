@@ -54,4 +54,11 @@ internal static class Mocks
 	{
 		public TestServiceWithEmptyConstructor() { }
 	}
+
+	internal sealed class TestDisposableService : ITestService, IDisposable
+	{
+		public int DisposeCount { get; private set; }
+
+		public void Dispose() => DisposeCount++;
+	}
 }

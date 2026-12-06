@@ -5,6 +5,7 @@ using System;
 using System.Runtime.CompilerServices;
 using Depra.IoC.Description;
 using Depra.IoC.Enums;
+using Depra.IoC.Exceptions;
 using Depra.IoC.Scope;
 
 namespace Depra.IoC.QoL.Builder
@@ -15,6 +16,34 @@ namespace Depra.IoC.QoL.Builder
 		public static IContainerBuilder NonLazy(this IContainerBuilder self)
 		{
 			self.LastRegistration.NonLazy = true;
+			return self;
+		}
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		public static IContainerBuilder ExternallyOwned(this IContainerBuilder self)
+		{
+			self.LastRegistration.ExternallyOwned = true;
+			return self;
+		}
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		public static IContainerBuilder As<TService>(this IContainerBuilder self)
+		{
+			self.LastRegistration.AddServiceType(typeof(TService));
+			return self;
+		}
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		public static IContainerBuilder AsSelf(this IContainerBuilder self)
+		{
+			var registration = self.LastRegistration;
+			if (registration is FactoryBasedServiceDescription)
+			{
+				throw new InvalidOperationException(
+					$"The implementation type of the factory registration for '{registration.Type.ToReadableName()}' is unknown. Use As<T>() instead.");
+			}
+
+			registration.AddServiceType(registration.LimitType);
 			return self;
 		}
 

@@ -70,4 +70,51 @@ internal static class Mocks
 
 		public void Dispose() => IsDisposed = true;
 	}
+
+	internal sealed class TestSyncAndAsyncDisposableService : ITestService, IDisposable, IAsyncDisposable
+	{
+		public int DisposeCount { get; private set; }
+		public bool DisposedAsynchronously { get; private set; }
+
+		public void Dispose() => DisposeCount++;
+
+		public ValueTask DisposeAsync()
+		{
+			DisposeCount++;
+			DisposedAsynchronously = true;
+			return default;
+		}
+	}
+
+	internal sealed class TestAsyncOnlyDisposableService : ITestService, IAsyncDisposable
+	{
+		public bool IsDisposed { get; private set; }
+
+		public async ValueTask DisposeAsync()
+		{
+			await Task.Yield();
+			IsDisposed = true;
+		}
+	}
+
+	internal sealed class TestServiceWithTokenDependency : ITestService
+	{
+		public TestServiceWithTokenDependency(TestServiceWithConstructor.Token token) => Token = token;
+
+		public TestServiceWithConstructor.Token Token { get; }
+	}
+
+	internal sealed class GenericDisposableService<T> : ITestService, IDisposable where T : EmptyGeneric
+	{
+		public bool IsDisposed { get; private set; }
+
+		public void Dispose() => IsDisposed = true;
+	}
+
+	internal sealed class TestServiceWithDisposableDependency : ITestService
+	{
+		public TestServiceWithDisposableDependency(TestDisposableService dependency) => Dependency = dependency;
+
+		public TestDisposableService Dependency { get; }
+	}
 }

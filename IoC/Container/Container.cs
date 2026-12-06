@@ -2,11 +2,11 @@
 // © 2022-2026 Depra <n.melnikov@depra.org>
 
 using System;
-using System.Collections;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using System.Threading;
 using System.Threading.Tasks;
 using Depra.IoC.Activation;
 using Depra.IoC.Description;
@@ -18,41 +18,42 @@ namespace Depra.IoC
 {
 	public sealed class Container : IContainer
 	{
+		private const LifetimeType MULTIPLE = (LifetimeType) int.MaxValue;
+
+		private readonly IScope _parent;
 		private readonly Scope _rootScope;
 		private readonly IActivationBuilder _activationBuilder;
+		private readonly AsyncOnlyDisposableFallback _asyncOnlyDisposableFallback;
 		private readonly ConcurrentDictionary<Type, ServiceDescription> _descriptors;
 		private readonly ConcurrentDictionary<ServiceDescription, Func<IScope, object>> _buildActivators;
 
-		public Container(IActivationBuilder activationBuilder, IEnumerable<ServiceDescription> descriptors)
+		public Container(IActivationBuilder activationBuilder, IEnumerable<ServiceDescription> descriptors,
+			IScope parent = null,
+			AsyncOnlyDisposableFallback asyncOnlyDisposableFallback = AsyncOnlyDisposableFallback.BLOCK_ON_THREAD_POOL)
 		{
 			Guard.AgainstNull(descriptors, nameof(descriptors));
 			Guard.AgainstNull(activationBuilder, nameof(activationBuilder));
 
-			_rootScope = new Scope(this);
+			_parent = parent;
 			_activationBuilder = activationBuilder;
+			_asyncOnlyDisposableFallback = asyncOnlyDisposableFallback;
 			_descriptors = new ConcurrentDictionary<Type, ServiceDescription>();
 			_buildActivators = new ConcurrentDictionary<ServiceDescription, Func<IScope, object>>();
+			_rootScope = new Scope(this, parent);
 
-			FillDescriptors(descriptors);
+			var descriptions = descriptors.ToArray();
+			FillDescriptors(descriptions);
+			CaptureRegisteredInstances(descriptions);
 		}
 
 		public void Dispose() => _rootScope.Dispose();
 
-		public async ValueTask DisposeAsync() => await _rootScope
-			.DisposeAsync()
-			.ConfigureAwait(false);
+		public ValueTask DisposeAsync() => _rootScope.DisposeAsync();
 
 		public IScope CreateScope()
 		{
+			_rootScope.ThrowIfDisposed();
 			var scope = new Scope(this, _rootScope);
-			ResolveNonLazy(scope);
-
-			return scope;
-		}
-
-		public IScope CreateScope(IScope parentScope)
-		{
-			var scope = new Scope(this, parentScope);
 			ResolveNonLazy(scope);
 
 			return scope;
@@ -65,12 +66,12 @@ namespace Depra.IoC
 				return descriptor;
 			}
 
-			if (service.IsAssignableFrom(typeof(IEnumerable)) && service.IsGenericType &&
-			    service.GetGenericTypeDefinition() == typeof(IEnumerable<>))
+			if (service.IsGenericType && service.GetGenericTypeDefinition() == typeof(IEnumerable<>))
 			{
-				var items = FindDescriptor(service.GetGenericArguments().Single());
+				var itemType = service.GetGenericArguments()[0];
+				var items = FindDescriptor(itemType);
 				return items != null
-					? _descriptors.GetOrAdd(service, BuildUsingMultipleDescriptor(service, items))
+					? _descriptors.GetOrAdd(service, BuildUsingMultipleDescriptor(service, itemType, items))
 					: null;
 			}
 
@@ -96,29 +97,38 @@ namespace Depra.IoC
 				throw new GenericArgumentsMismatch(service, typeBased.ImplementationType, exception);
 			}
 
-			var argumentsDescriptor = new TypeBasedServiceDescription(genericType, service, typeBased.Lifetime);
+			var closedDescriptor = new TypeBasedServiceDescription(genericType, service, typeBased.Lifetime)
+			{
+				ExternallyOwned = typeBased.ExternallyOwned
+			};
 
-			return _descriptors.GetOrAdd(service, argumentsDescriptor);
+			return _descriptors.GetOrAdd(service, closedDescriptor);
 		}
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
-		private object CreateInstance(IScope scope, ServiceDescription description) =>
-			_buildActivators.GetOrAdd(description, _ => BuildActivation(description, _activationBuilder))(scope);
+		private object CreateInstance(IScope activationScope, ServiceDescription description) =>
+			_buildActivators.GetOrAdd(description, _ => BuildActivation(description, _activationBuilder))(activationScope);
+
+		private object ResolveSingleton(ServiceDescription description)
+		{
+			_rootScope.ThrowIfDisposed();
+			return _rootScope.GetOrCreate(description, true);
+		}
 
 		private static Func<IScope, object> BuildActivation(ServiceDescription serviceDescription,
 			IActivationBuilder activationBuilder) => serviceDescription switch
 		{
 			InstanceBasedServiceDescription instanceBased => _ => instanceBased.Instance,
 			FactoryBasedServiceDescription factoryBased => factoryBased.Func,
-			MultipleServicesDescription multiple => BuildUsingMultipleDescriptor(multiple.Type, multiple).Func,
-			_ => activationBuilder.BuildActivation((TypeBasedServiceDescription) serviceDescription)
+			_ => activationBuilder.BuildActivation(serviceDescription)
 		};
 
-		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		private void FillDescriptors(IEnumerable<ServiceDescription> descriptors)
 		{
 			IDictionary<Type, ServiceDescription> descriptorsAsDictionary = _descriptors;
-			var descriptorGroups = descriptors.GroupBy(x => x.Type);
+			var descriptorGroups = descriptors
+				.SelectMany(x => x.ServiceTypes, (description, type) => (description, type))
+				.GroupBy(x => x.type, x => x.description);
 			foreach (var descriptorsGroup in descriptorGroups)
 			{
 				var items = descriptorsGroup.ToArray();
@@ -128,31 +138,42 @@ namespace Depra.IoC
 				}
 				else
 				{
-					const LifetimeType LIFETIME = (LifetimeType) int.MaxValue;
-					var multiple = new MultipleServicesDescription(descriptorsGroup.Key, LIFETIME, items);
+					var multiple = new MultipleServicesDescription(descriptorsGroup.Key, MULTIPLE, items);
 					descriptorsAsDictionary.Add(descriptorsGroup.Key, multiple);
 					var serviceType = typeof(IEnumerable<>).MakeGenericType(descriptorsGroup.Key);
-					descriptorsAsDictionary.Add(serviceType, BuildUsingMultipleDescriptor(serviceType, multiple));
+					descriptorsAsDictionary.Add(serviceType,
+						BuildUsingMultipleDescriptor(serviceType, descriptorsGroup.Key, multiple));
+				}
+			}
+		}
+
+		private void CaptureRegisteredInstances(IEnumerable<ServiceDescription> descriptions)
+		{
+			foreach (var description in descriptions.OfType<InstanceBasedServiceDescription>().Distinct())
+			{
+				if (!description.ExternallyOwned)
+				{
+					_rootScope.CaptureDisposable(description.Instance);
 				}
 			}
 		}
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
-		private static FactoryBasedServiceDescription BuildUsingMultipleDescriptor(Type serviceType, ServiceDescription description) =>
+		private static FactoryBasedServiceDescription BuildUsingMultipleDescriptor(Type serviceType, Type itemType,
+			ServiceDescription description) =>
 			new(serviceType, LifetimeType.TRANSIENT, scope =>
 			{
 				var items = (description as MultipleServicesDescription)?.Descriptors ?? new[] { description };
-				var scopeImpl = (Scope) scope;
-				var array = Array.CreateInstance(description.Type, items.Length);
+				var resolutionScope = (ResolutionScope) scope;
+				var array = Array.CreateInstance(itemType, items.Length);
 				for (var index = 0; index < array.Length; index++)
 				{
-					array.SetValue(scopeImpl.ResolveInternal(items[index]), index);
+					array.SetValue(resolutionScope.ResolveInternal(items[index]), index);
 				}
 
 				return array;
 			});
 
-		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		private void ResolveNonLazy(Scope scope)
 		{
 			var resolved = new HashSet<ServiceDescription>();
@@ -173,60 +194,29 @@ namespace Depra.IoC
 			}
 		}
 
-		private sealed class Scope : IScope
+		private abstract class ResolutionScope : IScope
 		{
-			private readonly Container _container;
-			private readonly ConcurrentStack<object> _disposables;
-			private readonly ConcurrentDictionary<ServiceDescription, object> _scopedInstances;
-			private readonly IScope _parentScope;
+			private readonly IScope _fallback;
 
-			public Scope(Container container, IScope parentScope = null)
+			protected ResolutionScope(Container container, IScope fallback)
 			{
-				_container = container;
-				_parentScope = parentScope;
-				_disposables = new ConcurrentStack<object>();
-				_scopedInstances = new ConcurrentDictionary<ServiceDescription, object>();
+				Container = container;
+				_fallback = fallback;
 			}
 
-			public void Dispose()
-			{
-				foreach (var disposable in _disposables)
-				{
-					if (disposable is IAsyncDisposable asyncDisposable)
-					{
-						Task.Run(async () => await asyncDisposable.DisposeAsync().ConfigureAwait(false))
-							.ConfigureAwait(false)
-							.GetAwaiter()
-							.GetResult();
-					}
-					else
-					{
-						((IDisposable) disposable).Dispose();
-					}
-				}
-			}
+			protected Container Container { get; }
 
-			public async ValueTask DisposeAsync()
-			{
-				foreach (var disposable in _disposables)
-				{
-					if (disposable is IAsyncDisposable asyncDisposable)
-					{
-						await asyncDisposable.DisposeAsync();
-					}
-					else
-					{
-						((IDisposable) disposable).Dispose();
-					}
-				}
-			}
+			public abstract void Dispose();
+
+			public abstract ValueTask DisposeAsync();
 
 			public bool CanResolve(Type service)
 			{
+				ThrowIfDisposed();
 				try
 				{
-					return _container.FindDescriptor(service) != null ||
-					       (_parentScope != null && _parentScope.CanResolve(service));
+					return Container.FindDescriptor(service) != null ||
+					       (_fallback != null && _fallback.CanResolve(service));
 				}
 				catch (GenericArgumentsMismatch)
 				{
@@ -236,15 +226,13 @@ namespace Depra.IoC
 
 			public object Resolve(Type service)
 			{
-				var descriptor = _container.FindDescriptor(service);
-				if (descriptor == null && _parentScope != null)
-				{
-					return _parentScope.Resolve(service);
-				}
-
+				ThrowIfDisposed();
+				var descriptor = Container.FindDescriptor(service);
 				if (descriptor == null)
 				{
-					throw new UnableFindRegistration(service);
+					return _fallback != null
+						? _fallback.Resolve(service)
+						: throw new UnableFindRegistration(service);
 				}
 
 				try
@@ -258,34 +246,149 @@ namespace Depra.IoC
 				}
 			}
 
-			[MethodImpl(MethodImplOptions.AggressiveInlining)]
-			internal object ResolveInternal(ServiceDescription description) => description.Lifetime switch
+			internal abstract object ResolveInternal(ServiceDescription description);
+
+			internal abstract void ThrowIfDisposed();
+		}
+
+		private sealed class Scope : ResolutionScope
+		{
+			private readonly ConcurrentStack<object> _disposables = new();
+			private readonly ConcurrentDictionary<ServiceDescription, Lazy<object>> _instances = new();
+			private int _disposed;
+
+			public Scope(Container container, IScope fallback) : base(container, fallback) { }
+
+			public override void Dispose()
 			{
-				LifetimeType.TRANSIENT => CreateInstance(description),
-				LifetimeType.SCOPED => _scopedInstances.GetOrAdd(description, _ => CreateInstance(description)),
-				_ => _container._rootScope.GetOrCreateSingleton(description, this)
+				if (Interlocked.Exchange(ref _disposed, 1) != 0)
+				{
+					return;
+				}
+
+				Type asyncOnlyType = null;
+				while (_disposables.TryPop(out var disposable))
+				{
+					if (disposable is IDisposable syncDisposable)
+					{
+						syncDisposable.Dispose();
+						continue;
+					}
+
+					var asyncDisposable = (IAsyncDisposable) disposable;
+					switch (Container._asyncOnlyDisposableFallback)
+					{
+						case AsyncOnlyDisposableFallback.THROW:
+							asyncOnlyType ??= disposable.GetType();
+							break;
+						case AsyncOnlyDisposableFallback.BLOCK_ON_CALLING_THREAD:
+							asyncDisposable.DisposeAsync().AsTask().GetAwaiter().GetResult();
+							break;
+						default:
+							Task.Run(() => asyncDisposable.DisposeAsync().AsTask()).GetAwaiter().GetResult();
+							break;
+					}
+				}
+
+				if (asyncOnlyType != null)
+				{
+					throw new InvalidOperationException(
+						$"'{asyncOnlyType.ToReadableName()}' only implements IAsyncDisposable. Use DisposeAsync to dispose the scope.");
+				}
+			}
+
+			public override async ValueTask DisposeAsync()
+			{
+				if (Interlocked.Exchange(ref _disposed, 1) != 0)
+				{
+					return;
+				}
+
+				while (_disposables.TryPop(out var disposable))
+				{
+					if (disposable is IAsyncDisposable asyncDisposable)
+					{
+						await asyncDisposable.DisposeAsync();
+					}
+					else
+					{
+						((IDisposable) disposable).Dispose();
+					}
+				}
+			}
+
+			internal override object ResolveInternal(ServiceDescription description) => description.Lifetime switch
+			{
+				LifetimeType.TRANSIENT => CreateInstance(description, this),
+				LifetimeType.SCOPED => GetOrCreate(description, false),
+				LifetimeType.SINGLETON => Container.ResolveSingleton(description),
+				_ => throw new AmbiguousRegistration(description.Type)
 			};
 
-			[MethodImpl(MethodImplOptions.AggressiveInlining)]
-			private object GetOrCreateSingleton(ServiceDescription description, Scope activationScope) => 
-				_scopedInstances.GetOrAdd(description, _ => activationScope.CreateInstance(description));
-
-			[MethodImpl(MethodImplOptions.AggressiveInlining)]
-			private object CreateInstance(ServiceDescription description)
+			internal override void ThrowIfDisposed()
 			{
-				var result = _container.CreateInstance(this, description);
-				if (result is IDisposable)
+				if (Volatile.Read(ref _disposed) != 0)
 				{
-					_disposables.Push(result);
+					throw new ObjectDisposedException(GetType().Name);
 				}
-
-				if (result is IAsyncDisposable)
-				{
-					_disposables.Push(result);
-				}
-
-				return result;
 			}
+
+			internal object GetOrCreate(ServiceDescription description, bool asSingleton)
+			{
+				var instance = _instances.GetOrAdd(description, key => new Lazy<object>(() =>
+					CreateInstance(key, asSingleton ? new SingletonActivationScope(Container, key) : this)));
+				try
+				{
+					return instance.Value;
+				}
+				catch
+				{
+					((ICollection<KeyValuePair<ServiceDescription, Lazy<object>>>) _instances)
+						.Remove(new KeyValuePair<ServiceDescription, Lazy<object>>(description, instance));
+					throw;
+				}
+			}
+
+			internal object CreateInstance(ServiceDescription description, IScope activationScope)
+			{
+				var instance = Container.CreateInstance(activationScope, description);
+				if (description is not InstanceBasedServiceDescription && !description.ExternallyOwned)
+				{
+					CaptureDisposable(instance);
+				}
+
+				return instance;
+			}
+
+			internal void CaptureDisposable(object instance)
+			{
+				if (instance is IDisposable or IAsyncDisposable)
+				{
+					_disposables.Push(instance);
+				}
+			}
+		}
+
+		private sealed class SingletonActivationScope : ResolutionScope
+		{
+			private readonly ServiceDescription _singleton;
+
+			public SingletonActivationScope(Container container, ServiceDescription singleton) :
+				base(container, container._parent) => _singleton = singleton;
+
+			public override void Dispose() { }
+
+			public override ValueTask DisposeAsync() => default;
+
+			internal override object ResolveInternal(ServiceDescription description) => description.Lifetime switch
+			{
+				LifetimeType.TRANSIENT => Container._rootScope.CreateInstance(description, this),
+				LifetimeType.SCOPED => throw new CaptiveDependency(_singleton.LimitType, description.Type),
+				LifetimeType.SINGLETON => Container.ResolveSingleton(description),
+				_ => throw new AmbiguousRegistration(description.Type)
+			};
+
+			internal override void ThrowIfDisposed() => Container._rootScope.ThrowIfDisposed();
 		}
 	}
 }
