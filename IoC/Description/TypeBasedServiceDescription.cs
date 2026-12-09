@@ -16,5 +16,7 @@ namespace Depra.IoC.Description
 		}
 
 		public Type ImplementationType { get; }
+
+		internal override Type LimitType => ImplementationType;
 	}
 }

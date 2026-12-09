@@ -16,5 +16,7 @@ namespace Depra.IoC.Description
 		}
 
 		public object Instance { get; }
+
+		internal override Type LimitType => Instance.GetType();
 	}
 }
